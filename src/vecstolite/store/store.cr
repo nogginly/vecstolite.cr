@@ -196,9 +196,13 @@ module Vecstolite
       new_id
     end
 
-    # Adds several entries, and any payloads they share, in one transaction.
-    # Embedding happens before the transaction opens, so a slow embedder never
-    # holds the write lock. If anything fails, nothing is kept.
+    # Adds several entries, and any payloads they share, in one transaction,
+    # and returns the new entry ids in the order they were added. Embedding
+    # happens before the transaction opens, so a slow embedder never holds the
+    # write lock. If anything fails, nothing is kept.
+    #
+    # Inside `transaction` it joins the open transaction instead; pass
+    # `vector:` to `Batch#add` there, or the embedder runs under the lock.
     #
     # A payload added to the batch has no id until the batch commits, so
     # `Batch#add_payload` returns a placeholder that `Batch#add` accepts in
@@ -211,11 +215,12 @@ module Vecstolite
     #   batch.add("Le ciel est bleu.", meta: Lang.new("fr"), payload_id: pair)
     # end
     # ```
-    def bulk(& : Batch(M, P) ->) : Nil
+    def bulk(& : Batch(M, P) ->) : Array(Int64)
       writable!
       batch = Batch(M, P).new
       yield batch
-      return if batch.empty?
+      ids = [] of Int64
+      return ids if batch.empty?
 
       prepared = batch.prepare(@embedder)
       store_write(index_changing: true) do
@@ -224,9 +229,11 @@ module Vecstolite
           payload_id = batch.resolve(item.payload_id, payload_ids)
           id = @repo.insert_entry(item.text, item.vector, item.meta.try(&.to_json), payload_id, item.key)
           @index.add(id, item.vector)
+          ids << id
         end
         record_graph_state
       end
+      ids
     end
 
     def get(id : Int64) : Entry(M, P)?

@@ -131,6 +131,30 @@ Spectator.describe "Vecstolite::Store scopes" do
       store.close
     end
 
+    it "joins bulk, and rolls its entries, payloads and caller rows back together" do
+      store = Store.open(":memory:", embedder)
+      with_notes(store)
+      texts = ["The sky is blue.", "The grass is green."]
+      vectors = embedder.embed_all(texts)
+
+      expect {
+        store.transaction do |scope|
+          ids = store.bulk do |batch|
+            shared = batch.add_payload(JSON::Any.new("shared"))
+            texts.each_with_index { |text, i| batch.add(text, vector: vectors[i], payload_id: shared) }
+          end
+          expect(ids.map { |id| store.get(id).try(&.text) }).to eq texts
+          ids.each { |id| scope.exec "INSERT INTO notes (entry_id, body) VALUES (?, ?)", id, "note" }
+          raise "boom"
+        end
+      }.to raise_error(/boom/)
+
+      expect(store.size).to eq 0
+      expect(store.stats[:payloads]).to eq 0
+      expect(note_count(store)).to eq 0
+      store.close
+    end
+
     it "raises on a readonly store" do
       Store.open(db_file_name, embedder) { |store| store.add("The sky is blue.") }
 
