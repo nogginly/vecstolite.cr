@@ -66,6 +66,14 @@ module Vecstolite
     @cache : NodeCache::Strategy
     @index : Index::Strategy
 
+    # The open scope, if any: how many calls share it, the fibre that opened
+    # it, whether a write inside it touched the index, and the first error a
+    # write inside it raised.
+    @depth = 0
+    @owner : Fiber? = nil
+    @dirty = false
+    @poison : Exception? = nil
+
     # Opens the store at *path*, or `":memory:"` for a private, unshared
     # database that vanishes with the process.
     #
@@ -147,6 +155,7 @@ module Vecstolite
     # Flushes anything held in memory and closes the database.
     def close : Nil
       return if @closed
+      outside_scope!("close")
       unless @readonly
         @repo.transaction do
           @index.flush
@@ -172,12 +181,10 @@ module Vecstolite
       embedding = vector || @embedder.embed(text)
 
       new_id = 0_i64
-      guarded do
-        @repo.transaction do
-          new_id = @repo.insert_entry(text, embedding, meta.try(&.to_json), payload_id, key)
-          @index.add(new_id, embedding)
-          record_graph_state
-        end
+      store_write(index_changing: true) do
+        new_id = @repo.insert_entry(text, embedding, meta.try(&.to_json), payload_id, key)
+        @index.add(new_id, embedding)
+        record_graph_state
       end
       new_id
     end
@@ -204,16 +211,14 @@ module Vecstolite
       return if batch.empty?
 
       prepared = batch.prepare(@embedder)
-      guarded do
-        @repo.transaction do
-          payload_ids = batch.payloads.map { |payload| @repo.insert_payload(payload.to_json) }
-          prepared.each do |item|
-            payload_id = batch.resolve(item.payload_id, payload_ids)
-            id = @repo.insert_entry(item.text, item.vector, item.meta.try(&.to_json), payload_id, item.key)
-            @index.add(id, item.vector)
-          end
-          record_graph_state
+      store_write(index_changing: true) do
+        payload_ids = batch.payloads.map { |payload| @repo.insert_payload(payload.to_json) }
+        prepared.each do |item|
+          payload_id = batch.resolve(item.payload_id, payload_ids)
+          id = @repo.insert_entry(item.text, item.vector, item.meta.try(&.to_json), payload_id, item.key)
+          @index.add(id, item.vector)
         end
+        record_graph_state
       end
     end
 
@@ -248,7 +253,7 @@ module Vecstolite
     def delete(id : Int64) : Bool
       writable!
       deleted = false
-      @repo.transaction { deleted = @repo.tombstone(id) }
+      store_write(index_changing: false) { deleted = @repo.tombstone(id) }
       deleted
     end
 
@@ -265,7 +270,7 @@ module Vecstolite
     def delete_payload(id : Int64) : Int32
       writable!
       count = 0
-      @repo.transaction do
+      store_write(index_changing: false) do
         count = @repo.tombstone_by_payload(id)
         @repo.delete_payload(id)
       end
@@ -284,20 +289,19 @@ module Vecstolite
     # rebuild; compacting after each deletion would cost one apiece.
     def compact! : Nil
       writable!
+      outside_scope!("compact!")
       return if tombstones == 0
 
-      guarded do
-        @repo.transaction do
-          # The graph goes first: its nodes reference the entry rows about to
-          # be purged, and every position is invalid after a rebuild anyway.
-          @index.clear
-          @repo.purge_tombstoned
-          @repo.each_live_vector { |entry_id, vector| @index.add(entry_id, vector) }
-          @index.flush
-          # Flushed inside this transaction, so the graph is on disk whatever
-          # the cache's usual write-through behaviour.
-          @repo.set_graph_meta(@index.entry_point, @index.max_layer, graph_saved: true)
-        end
+      store_write(index_changing: true) do
+        # The graph goes first: its nodes reference the entry rows about to
+        # be purged, and every position is invalid after a rebuild anyway.
+        @index.clear
+        @repo.purge_tombstoned
+        @repo.each_live_vector { |entry_id, vector| @index.add(entry_id, vector) }
+        @index.flush
+        # Flushed inside this transaction, so the graph is on disk whatever
+        # the cache's usual write-through behaviour.
+        @repo.set_graph_meta(@index.entry_point, @index.max_layer, graph_saved: true)
       end
     end
 
@@ -313,7 +317,9 @@ module Vecstolite
 
     def add_payload(payload : P) : Int64
       writable!
-      @repo.insert_payload(payload.to_json)
+      id = 0_i64
+      store_write(index_changing: false) { id = @repo.insert_payload(payload.to_json) }
+      id
     end
 
     def get_payload(id : Int64) : P?
@@ -325,7 +331,9 @@ module Vecstolite
     # comes from the entry's text, not from its payload.
     def update_payload(id : Int64, payload : P) : Bool
       writable!
-      @repo.update_payload(id, payload.to_json)
+      updated = false
+      store_write(index_changing: false) { updated = @repo.update_payload(id, payload.to_json) }
+      updated
     end
 
     # -------------------------------------------------------------------------
@@ -515,13 +523,73 @@ module Vecstolite
         graph_saved: @index.fully_persisted?)
     end
 
-    # A failed transaction rolls back the rows but not the strategy's own
-    # state, so the index is rebuilt from what actually survived.
-    private def guarded(&)
-      yield
-    rescue ex
-      rebuild_index
-      raise ex
+    # Runs a store write inside the current scope, opening one if none is
+    # open. *index_changing* marks the scope dirty before anything is written,
+    # so a write that fails part way through the index still triggers a
+    # rebuild. Any error poisons the scope, whether or not a caller rescues it.
+    private def store_write(index_changing : Bool, &)
+      in_scope do
+        @dirty = true if index_changing
+        begin
+          yield
+        rescue ex
+          @poison ||= ex
+          raise ex
+        end
+      end
+    end
+
+    private def in_scope(&)
+      if @depth == 0
+        open_scope { yield }
+      else
+        join_scope { yield }
+      end
+    end
+
+    # Steps:
+    # 1. Claim the scope for this fibre and open the SQLite transaction.
+    # 2. Run the block; if it returned but a write inside it failed, raise
+    #    that error so the transaction rolls back.
+    # 3. After a rollback, rebuild the index if anything touched it: the rows
+    #    are restored, but the strategy's in-memory state is not.
+    # 4. Release the scope however the block ended.
+    private def open_scope(&)
+      @owner = Fiber.current
+      @depth = 1
+      @dirty = false
+      @poison = nil
+      begin
+        @repo.transaction do
+          yield
+          poison = @poison
+          raise poison if poison
+        end
+      rescue ex
+        rebuild_index if @dirty
+        raise ex
+      ensure
+        @depth = 0
+        @owner = nil
+        @dirty = false
+        @poison = nil
+      end
+    end
+
+    private def join_scope(&)
+      unless Fiber.current.same?(@owner)
+        raise Error.new("Store is inside a transaction opened by another fibre.")
+      end
+      @depth += 1
+      begin
+        yield
+      ensure
+        @depth -= 1
+      end
+    end
+
+    private def outside_scope!(operation : String) : Nil
+      raise Error.new("Cannot #{operation} inside a transaction.") if @depth > 0
     end
 
     private def rebuild_index : Nil
