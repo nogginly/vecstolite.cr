@@ -14,7 +14,33 @@ outstanding belongs here, because nobody greps a codebase for open questions.
 
 ## MUST FIX
 
-Nothing currently.
+**`allowed:` on `search` and `search_vector` (`DESIGN.md` §8).** The second
+half of the extension work: a knowledge-graph layer must restrict a search to
+entries it chooses — only entities, say. `Index::Strategy#search` already takes
+`allowed : Set(Int64)?`, but HNSW applies it after the beam, so a selective set
+returns nothing, and a caller that treats "no match" as "create" silently
+duplicates data. The routing must therefore ship with the argument:
+
+1. An exact scan over the allowed ids when `allowed.size <= flat_threshold`
+   or `allowed.size / size < 0.05`; otherwise the index with `allowed`,
+   oversampled as today. Thresholds settable at open.
+2. A `Repository` read of the vectors for a set of ids, through `json_each`
+   rather than a long `IN` list, excluding tombstones in SQL, and reusing one
+   buffer (unlike `Index::Flat`, below).
+3. Specs: routing picks the expected branch; the exact branch equals Flat
+   restricted to the same live ids, tombstones in the set included; the
+   post-filter branch, forced with `flat_threshold: 0`, meets a recall floor
+   measured separately for 10% and 50% sets, with the guard against 1.0. The
+   existing harness bypasses `Store`, so this needs a Store-level one.
+4. Reword `DESIGN.md` §8 and §10, which say tombstones are excluded through
+   `allowed`; the build drops them in `resolve` and will keep doing so.
+
+**Release a tombstoned entry's key.** `Repository#tombstone` clears text, meta
+and payload but not `key`, and `check_key_available` finds tombstoned rows, so
+a deleted key cannot be added again until `compact!`. Any re-ingest under
+deterministic keys hits this. Set `key = NULL` in both tombstone statements,
+and say in the README that `get_by_key` on a deleted key returns `nil`. A
+separate small PR.
 
 ---
 
@@ -78,6 +104,11 @@ need fault injection into the repository rather than a black-box spec.
 with a different index strategy, raises rather than serving reads. Building the
 graph in memory without persisting it would work, and is the obvious fix if a
 readonly consumer appears.
+
+**Count index rebuilds.** A rollback after an index write rebuilds the index;
+one without does not. Nothing exposes which happened, so the specs check that
+the store is correct afterwards but not that a needless rebuild was avoided. A
+`rebuilds` figure in `stats` would close that, and help benchmarks too.
 
 **Suite runtime.** 28 seconds, dominated by the 500-entry volume specs and the
 2,000-vector recall harness. Tag them, or shrink the corpora, if it starts

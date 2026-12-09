@@ -442,7 +442,7 @@ The proposed `entries_for_payload` was not built; nothing needed it.
 ### Bulk
 
 ```cr
-def bulk(& : Batch(M, P) ->) : Nil
+def bulk(& : Batch(M, P) ->) : Array(Int64)
 
 store.bulk do |batch|
   pair = batch.add_payload(Translation.new("The sky is blue.", "Le ciel est bleu."))
@@ -461,6 +461,37 @@ batch has no id yet. `Batch#add_payload` returns a placeholder that
 transaction. A placeholder is only valid in the batch that issued it. This
 differs from 0.6.x, where inserts happened immediately and `add_payload`
 returned a real id.
+
+After 0.7.0, `bulk` returns the new entry ids in `add` order, so a caller can
+attach its own rows to them.
+
+### Caller scopes (after 0.7.0)
+
+```cr
+def transaction(& : Scope ->) : Nil
+def read(& : Scope -> T) : T forall T
+```
+
+Added so that a layer built on Vecstolite (the first is a knowledge graph for
+W2a and W2b) can keep its own tables in the same file and commit them with the
+store's entries. Vecstolite gains no graph concept, and the core schema stays
+at version 4.
+
+Departures from the extension-points proposal, and why:
+
+1. **No schema-extension hook.** The proposal's `SchemaExtension` was cut:
+   a consumer creates and versions its own tables inside `transaction`. A hook
+   would tie core to consumers' versions for no gain until a second consumer
+   exists.
+2. **A narrow `Scope`, not the connection.** The raw `DB::Connection` would
+   allow a nested `db.transaction`, closing the connection, or keeping it past
+   the block.
+3. **Joining, not savepoints**, with strict poisoning and reads enforced by
+   `PRAGMA query_only`. The reasoning is in `DEVELOPMENT.md`, "One scope per
+   store, joined rather than nested".
+
+The proposal's other half, an `allowed:` argument on search, is §8's
+restriction mechanism; it is tracked in `SCOPE.md`.
 
 ### Search
 
