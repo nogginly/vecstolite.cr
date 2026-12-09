@@ -163,6 +163,17 @@ module Vecstolite
       end
     end
 
+    # A `Scope` over this connection, for caller SQL inside a store's
+    # transaction or read. The store expires it when its block ends.
+    def scope : Scope
+      Scope.new(@db)
+    end
+
+    # While on, the connection refuses every write, including the caller's.
+    def query_only=(on : Bool) : Nil
+      @db.exec "PRAGMA query_only = #{on ? 1 : 0}"
+    end
+
     # -------------------------------------------------------------------------
     # Metadata
     # -------------------------------------------------------------------------

@@ -71,8 +71,15 @@ module Vecstolite
     # write inside it raised.
     @depth = 0
     @owner : Fiber? = nil
+    @mode = ScopeMode::Write
+    @scope : Scope? = nil
     @dirty = false
     @poison : Exception? = nil
+
+    private enum ScopeMode
+      Write
+      Read
+    end
 
     # Opens the store at *path*, or `":memory:"` for a private, unshared
     # database that vanishes with the process.
@@ -337,6 +344,52 @@ module Vecstolite
     end
 
     # -------------------------------------------------------------------------
+    # Scopes
+    # -------------------------------------------------------------------------
+
+    # Runs the block in one write transaction on the store's connection, and
+    # yields a `Scope` for the caller's own SQL. Store writes inside the block
+    # (`add`, `bulk`, `delete` and the rest) join the same transaction, so the
+    # caller's rows and the store's commit or roll back together.
+    #
+    # If the block raises, everything rolls back and the error propagates. If
+    # a store write inside the block raises, the transaction is poisoned: it
+    # rolls back and the store's error is raised again when the block returns,
+    # even if the caller rescued it. A rollback after an index write rebuilds
+    # the index, which takes time proportional to the store's size.
+    #
+    # Pass `vector:` to `add` inside the block, so the embedder never runs
+    # while the write lock is held. Raises on a readonly or closed store, and
+    # inside `read`.
+    #
+    # ```
+    # vector = store.embedder.embed(body)
+    # store.transaction do |scope|
+    #   entry_id = store.add(body, vector: vector)
+    #   scope.exec "INSERT INTO notes (entry_id, body) VALUES (?, ?)", entry_id, body
+    # end
+    # ```
+    def transaction(& : Scope ->) : Nil
+      writable!
+      in_scope(ScopeMode::Write) { |scope| yield scope }
+    end
+
+    # Runs the block in one read transaction on the store's connection, yields
+    # a `Scope` for the caller's own SQL, and returns the block's value.
+    # Searches inside the block see the same state as the caller's queries.
+    #
+    # Store writes, `transaction`, and caller SQL that writes all raise inside
+    # the block. Allowed on a readonly store. Inside `transaction`, it joins
+    # the open transaction instead of opening one.
+    def read(& : Scope -> T) : T forall T
+      readable!
+      # Boxed, because T may itself be nilable.
+      result = [] of T
+      in_scope(ScopeMode::Read) { |scope| result << (yield scope) }
+      result.first
+    end
+
+    # -------------------------------------------------------------------------
     # Search
     # -------------------------------------------------------------------------
 
@@ -528,7 +581,7 @@ module Vecstolite
     # so a write that fails part way through the index still triggers a
     # rebuild. Any error poisons the scope, whether or not a caller rescues it.
     private def store_write(index_changing : Bool, &)
-      in_scope do
+      in_scope(ScopeMode::Write) do
         @dirty = true if index_changing
         begin
           yield
@@ -539,29 +592,36 @@ module Vecstolite
       end
     end
 
-    private def in_scope(&)
-      if @depth == 0
-        open_scope { yield }
+    private def in_scope(mode : ScopeMode, &)
+      scope = @scope
+      if scope && @depth > 0
+        join_scope(mode, scope) { |joined| yield joined }
       else
-        join_scope { yield }
+        open_scope(mode) { |opened| yield opened }
       end
     end
 
     # Steps:
-    # 1. Claim the scope for this fibre and open the SQLite transaction.
-    # 2. Run the block; if it returned but a write inside it failed, raise
-    #    that error so the transaction rolls back.
+    # 1. Claim the scope for this fibre. A read scope makes the connection
+    #    refuse writes, so caller SQL cannot write through it either.
+    # 2. Open the SQLite transaction and run the block. If the block returned
+    #    but a write inside it failed, raise that error so the transaction
+    #    rolls back.
     # 3. After a rollback, rebuild the index if anything touched it: the rows
     #    are restored, but the strategy's in-memory state is not.
     # 4. Release the scope however the block ended.
-    private def open_scope(&)
+    private def open_scope(mode : ScopeMode, &)
+      scope = @repo.scope
       @owner = Fiber.current
+      @mode = mode
+      @scope = scope
       @depth = 1
       @dirty = false
       @poison = nil
       begin
+        @repo.query_only = true if mode.read?
         @repo.transaction do
-          yield
+          yield scope
           poison = @poison
           raise poison if poison
         end
@@ -569,27 +629,31 @@ module Vecstolite
         rebuild_index if @dirty
         raise ex
       ensure
+        scope.expire
+        @repo.query_only = false if mode.read?
         @depth = 0
         @owner = nil
+        @scope = nil
         @dirty = false
         @poison = nil
       end
     end
 
-    private def join_scope(&)
+    private def join_scope(mode : ScopeMode, scope : Scope, &)
       unless Fiber.current.same?(@owner)
         raise Error.new("Store is inside a transaction opened by another fibre.")
       end
+      raise Error.new("Cannot write inside a read.") if mode.write? && @mode.read?
       @depth += 1
       begin
-        yield
+        yield scope
       ensure
         @depth -= 1
       end
     end
 
     private def outside_scope!(operation : String) : Nil
-      raise Error.new("Cannot #{operation} inside a transaction.") if @depth > 0
+      raise Error.new("Cannot #{operation} inside a transaction or read.") if @depth > 0
     end
 
     private def rebuild_index : Nil
