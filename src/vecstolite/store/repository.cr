@@ -315,6 +315,31 @@ module Vecstolite
       end
     end
 
+    # Yields the id and vector of each live entry among *ids*, in id order.
+    # Tombstoned and unknown ids are skipped.
+    #
+    # The vector is decoded into *buffer*, which must hold `dimensions`
+    # values and is overwritten on every row: copy it to keep it. Reusing one
+    # buffer means a scan allocates nothing per row.
+    def each_vector_in(ids : Enumerable(Int64), buffer : Embedding, & : Int64, Embedding ->) : Nil
+      check_dimensions(buffer)
+      @db.query(
+        <<-SQL,
+          SELECT v.entry_id, v.vector
+          FROM #{TABLE_VECTORS} v JOIN #{TABLE_ENTRIES} e ON e.id = v.entry_id
+          WHERE e.deleted = 0 AND v.entry_id IN (SELECT value FROM json_each(?))
+          ORDER BY v.entry_id
+          SQL
+        ids.to_a.to_json
+      ) do |result_set|
+        result_set.each do
+          entry_id = result_set.read(Int64)
+          unpack_vector_into(result_set.read(Bytes), buffer)
+          yield entry_id, buffer
+        end
+      end
+    end
+
     # Marks an entry deleted and releases its text, metadata and payload link.
     # The vector and graph node remain until compaction, because the node is
     # still a routing waypoint for live neighbours. Returns false if the entry
@@ -599,6 +624,15 @@ module Vecstolite
         count = blob.size // 4
         Embedding.new(count) do |i|
           IO::ByteFormat::LittleEndian.decode(Float32, blob[i * 4, 4])
+        end
+      end
+    end
+
+    private def unpack_vector_into(blob : Bytes, buffer : Embedding) : Nil
+      case @encoding
+      in Encoding::F32
+        buffer.size.times do |i|
+          buffer[i] = IO::ByteFormat::LittleEndian.decode(Float32, blob[i * 4, 4])
         end
       end
     end

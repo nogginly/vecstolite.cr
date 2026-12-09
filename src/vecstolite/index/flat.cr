@@ -11,7 +11,9 @@ module Vecstolite
     # after an unclean exit. Queries cost one pass over `vecsto_vectors`.
     #
     # Two uses: small stores, where a graph costs more than it saves; and as
-    # the oracle a recall harness measures `HNSW` against.
+    # the oracle a recall harness measures `HNSW` against. A store also uses
+    # one for searches restricted to a small set of entries, whatever its own
+    # strategy: with *allowed*, the scan reads only those entries' vectors.
     class Flat < Strategy
       def initialize(@repo : Repository)
       end
@@ -29,9 +31,7 @@ module Vecstolite
         # Keep the k best seen so far in a max-heap keyed by distance, so the
         # worst is always the one to evict.
         worst_first = BinaryHeap(Hit).new { |this, that| this.score <= that.score }
-        @repo.each_live_vector do |entry_id, candidate|
-          next if allowed && !allowed.includes?(entry_id)
-
+        keep = ->(entry_id : Int64, candidate : Embedding) do
           score = 1.0_f32 - distance(vector, candidate)
           if worst_first.size < k
             worst_first.push(Hit.new(entry_id, score))
@@ -39,6 +39,14 @@ module Vecstolite
             worst_first.pop
             worst_first.push(Hit.new(entry_id, score))
           end
+          nil
+        end
+
+        if allowed
+          buffer = Embedding.new(vector.size)
+          @repo.each_vector_in(allowed, buffer) { |entry_id, candidate| keep.call(entry_id, candidate) }
+        else
+          @repo.each_live_vector { |entry_id, candidate| keep.call(entry_id, candidate) }
         end
 
         results = Array(Hit).new(worst_first.size)

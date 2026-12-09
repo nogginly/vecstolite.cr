@@ -37,6 +37,12 @@ module Vecstolite
     # a short result, rather than escalating to a whole-graph scan.
     DEFAULT_OVERSAMPLE_ROUNDS = 3
 
+    # A search restricted to at most this many entries, or to less than this
+    # share of the live entries, scans those entries exactly instead of
+    # filtering the index's results.
+    DEFAULT_FLAT_THRESHOLD = 10_000
+    DEFAULT_FLAT_RATIO     =   0.05
+
     # An entry as stored. `text` and `meta` are absent on a deleted entry
     # whose space has been released but whose graph node still routes.
     record Entry(M, P),
@@ -60,11 +66,14 @@ module Vecstolite
     getter path : String
     getter embedder : VectorEmbedder
     getter oversample_rounds : Int32
+    getter flat_threshold : Int32
+    getter flat_ratio : Float64
     getter? closed : Bool
 
     @repo : Repository
     @cache : NodeCache::Strategy
     @index : Index::Strategy
+    @exact : Index::Flat
 
     # The open scope, if any: how many calls share it, the fibre that opened
     # it, whether a write inside it touched the index, and the first error a
@@ -91,6 +100,10 @@ module Vecstolite
     # entries in its results. Each round asks the index for four times as
     # many hits; past the limit, a search returns fewer than `k` rather than
     # slowing to a whole-graph scan. Compacting is what restores full results.
+    #
+    # *flat_threshold* and *flat_ratio* decide when a search with `allowed:`
+    # scans the allowed entries exactly: when there are at most
+    # *flat_threshold* of them, or fewer than *flat_ratio* of the live entries.
     def self.open(path : String,
                   embedder : VectorEmbedder,
                   index : Index::Config = Index.hnsw,
@@ -99,9 +112,11 @@ module Vecstolite
                   create_if_missing : Bool = true,
                   verify_embedder : Bool = true,
                   page_cache_bytes : Int64 = Repository::DEFAULT_PAGE_CACHE_BYTES,
-                  oversample_rounds : Int32 = DEFAULT_OVERSAMPLE_ROUNDS) : self
+                  oversample_rounds : Int32 = DEFAULT_OVERSAMPLE_ROUNDS,
+                  flat_threshold : Int32 = DEFAULT_FLAT_THRESHOLD,
+                  flat_ratio : Float64 = DEFAULT_FLAT_RATIO) : self
       new(path, embedder, index, cache, readonly, create_if_missing, verify_embedder,
-        page_cache_bytes, oversample_rounds)
+        page_cache_bytes, oversample_rounds, flat_threshold, flat_ratio)
     end
 
     # Opens the store, yields it, and closes it even if the block raises.
@@ -113,9 +128,11 @@ module Vecstolite
                   create_if_missing : Bool = true,
                   verify_embedder : Bool = true,
                   page_cache_bytes : Int64 = Repository::DEFAULT_PAGE_CACHE_BYTES,
-                  oversample_rounds : Int32 = DEFAULT_OVERSAMPLE_ROUNDS, &)
+                  oversample_rounds : Int32 = DEFAULT_OVERSAMPLE_ROUNDS,
+                  flat_threshold : Int32 = DEFAULT_FLAT_THRESHOLD,
+                  flat_ratio : Float64 = DEFAULT_FLAT_RATIO, &)
       store = open(path, embedder, index, cache, readonly, create_if_missing, verify_embedder,
-        page_cache_bytes, oversample_rounds)
+        page_cache_bytes, oversample_rounds, flat_threshold, flat_ratio)
       begin
         yield store
       ensure
@@ -131,8 +148,12 @@ module Vecstolite
                              create_if_missing : Bool,
                              verify_embedder : Bool,
                              page_cache_bytes : Int64,
-                             @oversample_rounds : Int32)
+                             @oversample_rounds : Int32,
+                             @flat_threshold : Int32,
+                             @flat_ratio : Float64)
       raise ArgumentError.new("oversample_rounds must be at least 1") if @oversample_rounds < 1
+      raise ArgumentError.new("flat_threshold must not be negative") if @flat_threshold < 0
+      raise ArgumentError.new("flat_ratio must be between 0 and 1") unless 0.0 <= @flat_ratio <= 1.0
       @closed = false
       @repo = Repository.open(@path,
         dimensions: @embedder.dimensions,
@@ -148,6 +169,7 @@ module Vecstolite
       # assignments inside a begin/rescue body as definite.
       @cache = cache_mode.build(@repo)
       @index = index_config.build(@repo, @cache)
+      @exact = Index::Flat.new(@repo)
 
       begin
         check_embedder if verify_embedder
@@ -401,18 +423,30 @@ module Vecstolite
     # -------------------------------------------------------------------------
 
     # Returns up to *k* entries nearest to *query*, nearest first.
+    #
+    # *allowed*, when given, restricts the results to those entry ids. A small
+    # set (see `exact_search?`) is scanned exactly, so the result is the true
+    # nearest *k* among them. A larger one filters the index's results, which
+    # is fast but approximate, and may return fewer than *k*.
     def search(query : String,
                k : Int32 = DEFAULT_K,
-               ef_search : Int32 = DEFAULT_EF_SEARCH) : Array(SearchResult(M, P))
-      search_vector(@embedder.embed(query), k, ef_search)
+               ef_search : Int32 = DEFAULT_EF_SEARCH,
+               allowed : Set(Int64)? = nil) : Array(SearchResult(M, P))
+      search_vector(@embedder.embed(query), k, ef_search, allowed)
     end
 
     # Searches with an embedding you already have.
     def search_vector(query : Embedding,
                       k : Int32 = DEFAULT_K,
-                      ef_search : Int32 = DEFAULT_EF_SEARCH) : Array(SearchResult(M, P))
+                      ef_search : Int32 = DEFAULT_EF_SEARCH,
+                      allowed : Set(Int64)? = nil) : Array(SearchResult(M, P))
       readable!
       return [] of SearchResult(M, P) if k <= 0 || @index.size == 0
+      if allowed
+        return [] of SearchResult(M, P) if allowed.empty?
+        # Tombstones are excluded in SQL here; `resolve` is only a backstop.
+        return resolve(@exact.search(query, k, allowed: allowed), k) if exact_search?(allowed.size)
+      end
 
       # A graph keeps tombstoned nodes as routing waypoints, so a search can
       # return entries that are no longer live. Ask for more and drop them,
@@ -424,11 +458,23 @@ module Vecstolite
       request = k
       @oversample_rounds.times do
         request = Math.min(request, @index.size)
-        results = resolve(@index.search(query, k: request, ef: ef_search), k)
+        results = resolve(@index.search(query, k: request, ef: ef_search, allowed: allowed), k)
         break if results.size >= k || request >= @index.size
         request *= 4
       end
       results
+    end
+
+    # True when a search restricted to *allowed_size* entries scans them
+    # exactly rather than filtering the index's results.
+    #
+    # A graph search cannot simply skip disallowed nodes, because they are
+    # the roads to allowed ones: it searches as usual and filters afterwards.
+    # A selective set would then find few or no allowed entries among the
+    # beam, and a caller that treats "no match" as "create" would duplicate
+    # data. Scanning a small set exactly is both correct and cheap.
+    def exact_search?(allowed_size : Int32) : Bool
+      allowed_size <= @flat_threshold || allowed_size < @flat_ratio * @repo.live_count
     end
 
     # -------------------------------------------------------------------------
