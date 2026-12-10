@@ -244,6 +244,25 @@ To trade speed for recall, widen the search beam:
 results = store.search("sky colour", k: 5, ef_search: 100)
 ```
 
+To search only some entries — only a layer's entities, say — pass their ids:
+
+```cr
+results = store.search("sky colour", k: 5, allowed: Set{sky_id, sea_id, grass_id})
+```
+
+How the store answers depends on the size of the set, and
+`store.exact_search?(allowed.size)` tells you which way it will go:
+
+- **A small set is scanned exactly**: at most `flat_threshold` entries (10,000)
+  or under `flat_ratio` (5%) of the live ones. The result is the true nearest
+  `k` among them, and costs time in proportion to the set's size.
+- **A larger set filters the index's results.** This is fast and approximate,
+  and can return fewer than `k`. The store asks the index for enough hits that
+  about twice `k` should be allowed, then widens like the tombstone search
+  below.
+
+Both limits are settable at open. Tombstoned ids in the set are skipped.
+
 ### Deleting and compacting
 
 ```cr

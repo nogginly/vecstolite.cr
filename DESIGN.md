@@ -490,8 +490,8 @@ Departures from the extension-points proposal, and why:
    `PRAGMA query_only`. The reasoning is in `DEVELOPMENT.md`, "One scope per
    store, joined rather than nested".
 
-The proposal's other half, an `allowed:` argument on search, is §8's
-restriction mechanism; it is tracked in `SCOPE.md`.
+The proposal's other half, an `allowed:` argument on search, is built: see §8,
+"Restricting to chosen entries".
 
 ### Search
 
@@ -599,12 +599,11 @@ benchmark reports score parity alongside it for that reason.
 
 ## 8. Filtering
 
-> **Deferred to after 0.7.0.** Filtering is net new capability rather than core
-> to storing and finding vectors, and no current workload needs it. Nothing
-> about deferring it is expensive: `meta` is already JSON, the selectivity
-> routing touches no schema, and `filter:` can be added to `search` as a
-> defaulted argument without breaking callers. The design below stands as the
-> plan.
+> **`filter:` deferred to after 0.7.0; `allowed:` built after it.** Filtering
+> on `meta` is net new capability, and no current workload needs it. The layer
+> beneath it — restricting a search to a set of entry ids, with the routing
+> below — was built for layers on top of Vecstolite (§6, "Caller scopes"). A
+> later `filter:` compiles to that set, so the routing is shared.
 
 ```cr
 filter = Vecstolite::Filter.eq("language", "fr") &
@@ -624,30 +623,51 @@ while pretending most of its nodes are absent, because those nodes are the
 roads. So the store picks per query:
 
 ```mermaid
+---
+config:
+  layout: elk
+---
 flowchart TD
-    Q["search(query, k, filter)"] --> F{"filter given?"}
-    F -->|no| ANN["index.search(k, ef)"]
-    F -->|yes| CNT["repository.count_matching(filter)"]
-    CNT --> SEL{"matches <= flat_threshold
-    or matches / live < ratio?"}
-    SEL -->|yes, selective| EX["exact scan over
-    matching rows only"]
-    SEL -->|no, permissive| POST["index.search with allowed set,
-    oversample k -> 4k -> 16k,
+    Q["search(query, k, allowed)"] --> F{{"allowed given?"}}
+    F -->|no| ANN["index.search, k first"]
+    F -->|yes| SEL{{"size <= flat_threshold
+    or size / live < flat_ratio?"}}
+    SEL -->|yes, selective| EX["exact scan over the allowed
+    rows only, tombstones skipped in SQL"]
+    SEL -->|no, permissive| POST["index.search with allowed,
+    first request about 2k / share"]
+    ANN --> OS["widen fourfold per round,
     capped at oversample_rounds"]
-    ANN --> R["resolve ord -> entry, memoise payloads"]
+    POST --> OS
+    OS --> R["resolve: drop tombstones, memoise payloads"]
     EX --> R
-    POST --> R
     R --> OUT["Array(SearchResult)"]
 ```
 
-Defaults: `flat_threshold = 10_000` rows, `ratio = 0.05`, `oversample_rounds = 3`
-rounds. All three are settable at open. When the oversample cap is reached the
-result is short of `k` rather than looping to a full-graph search — 0.6.x's
-tombstone loop could escalate to scanning everything on every query.
+Defaults: `flat_threshold = 10_000` rows, `flat_ratio = 0.05`,
+`oversample_rounds = 3` rounds. All three are settable at open. When the
+oversample cap is reached the result is short of `k` rather than looping to a
+full-graph search — 0.6.x's tombstone loop could escalate to scanning
+everything on every query.
 
-Tombstone exclusion uses this same `allowed` mechanism, so there is one code
-path, not two.
+### Restricting to chosen entries
+
+`search(query, allowed: ids)` is the routing above with the set given
+directly. Two things in the build depart from the plan:
+
+1. **The first request is sized by the set's share.** Starting at `k`, as an
+   unrestricted search does, three rounds reach `16k`, which leaves only
+   `16k × share` allowed hits: at a 6% set, recall measured 0.77. Asking first
+   for about `2k / share` expects roughly `2k` allowed hits at once, and
+   measured 1.0 at 6% and at 10%. The harness is in `allowed_spec.cr`.
+2. **Tombstones are not excluded through `allowed`.** The plan had one code
+   path for both. The build drops tombstones in `resolve`, and the exact
+   branch also skips them in SQL. Building a set of every live id per query
+   would cost more than the oversampling it replaces.
+
+Filtering half the entries scored 1.0 even where an unrestricted search did
+not: the first round's filtered-out hits widen the next request, so a
+restricted query searches harder than an unrestricted one.
 
 ### Indexed meta fields (optional)
 

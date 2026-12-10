@@ -14,27 +14,6 @@ outstanding belongs here, because nobody greps a codebase for open questions.
 
 ## MUST FIX
 
-**`allowed:` on `search` and `search_vector` (`DESIGN.md` §8).** The second
-half of the extension work: a knowledge-graph layer must restrict a search to
-entries it chooses — only entities, say. `Index::Strategy#search` already takes
-`allowed : Set(Int64)?`, but HNSW applies it after the beam, so a selective set
-returns nothing, and a caller that treats "no match" as "create" silently
-duplicates data. The routing must therefore ship with the argument:
-
-1. An exact scan over the allowed ids when `allowed.size <= flat_threshold`
-   or `allowed.size / size < 0.05`; otherwise the index with `allowed`,
-   oversampled as today. Thresholds settable at open.
-2. A `Repository` read of the vectors for a set of ids, through `json_each`
-   rather than a long `IN` list, excluding tombstones in SQL, and reusing one
-   buffer (unlike `Index::Flat`, below).
-3. Specs: routing picks the expected branch; the exact branch equals Flat
-   restricted to the same live ids, tombstones in the set included; the
-   post-filter branch, forced with `flat_threshold: 0`, meets a recall floor
-   measured separately for 10% and 50% sets, with the guard against 1.0. The
-   existing harness bypasses `Store`, so this needs a Store-level one.
-4. Reword `DESIGN.md` §8 and §10, which say tombstones are excluded through
-   `allowed`; the build drops them in `resolve` and will keep doing so.
-
 **Release a tombstoned entry's key.** `Repository#tombstone` clears text, meta
 and payload but not `key`, and `check_key_available` finds tombstoned rows, so
 a deleted key cannot be added again until `compact!`. Any re-ingest under
@@ -77,12 +56,13 @@ heap failed: its high-water mark never shrinks, and bytes in use went negative
 under a conservative collector. Re-run `footprint` to replace the 3.3 KB per
 node the README currently derives from the code.
 
-**Metadata filtering (`DESIGN.md` §8).** The `Filter` AST over `json_extract`,
-with selectivity routing between post-filtered HNSW and an exact scan over
-matching rows. Deferred to after 0.7.0: it is net new capability rather than
-core, and no current workload needs it. `meta` is already JSON and the
-selectivity routing touches no schema, so nothing about deferring it is
-expensive. W2b (chunked document knowledge) is the likely first consumer.
+**Metadata filtering (`DESIGN.md` §8).** The `Filter` AST over `json_extract`.
+The routing beneath it is built: `search(allowed:)` already chooses between
+post-filtered HNSW and an exact scan over the allowed rows. What remains is
+compiling a `Filter` to an allowed set (or straight to the exact scan's SQL,
+which avoids materialising a large set). No current workload needs it; W2b
+(chunked document knowledge) is the likely first consumer, and layers on top
+can already restrict by id.
 
 **int8 vector quantisation (`DESIGN.md` §5.3).** The `encoding` metadata key is
 already written, so this needs no migration. A 768-dimension vector drops from
@@ -122,8 +102,9 @@ ingest is real.
 dimensions takes 6.72 ms, where the arithmetic alone — some 750k multiply-adds
 — should take well under a millisecond. The cost is per-row: a SQLite fetch
 plus `unpack_vector` building a fresh 3 KB slice that is discarded
-immediately. A reusable buffer through `Repository#each_live_vector` would
-likely take most of it back. Matters for the recall harness and for anyone
+immediately. `Repository#each_vector_in` already reuses one buffer for
+restricted scans; the same for `each_live_vector` would likely take most of
+it back. Matters for the recall harness and for anyone
 using Flat on a store of any size; does not affect HNSW, which reads a handful
 of nodes per query.
 
