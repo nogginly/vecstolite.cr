@@ -14,7 +14,18 @@ outstanding belongs here, because nobody greps a codebase for open questions.
 
 ## MUST FIX
 
-Nothing currently.
+**Release a tombstoned entry's key (for 0.8.1).** `Repository#tombstone` clears
+text, meta and payload but not `key`, and `check_key_available` finds
+tombstoned rows, so a deleted key cannot be added again until `compact!`. Any
+re-ingest under deterministic keys hits this. The fix:
+
+1. Set `key = NULL` in both tombstone statements.
+2. On a writable open, run `UPDATE vecsto_entries SET key = NULL WHERE
+   deleted = 1` once, so tombstones written by 0.7.0 and 0.8.0 release theirs
+   too. Idempotent; no schema change.
+3. **Call out in the release note:** `get_by_key` on a deleted key returns
+   `nil`. Today it returns the tombstone, with its text and metadata cleared,
+   because `entry_by_key` does not filter deleted rows.
 
 ---
 
@@ -51,12 +62,13 @@ heap failed: its high-water mark never shrinks, and bytes in use went negative
 under a conservative collector. Re-run `footprint` to replace the 3.3 KB per
 node the README currently derives from the code.
 
-**Metadata filtering (`DESIGN.md` §8).** The `Filter` AST over `json_extract`,
-with selectivity routing between post-filtered HNSW and an exact scan over
-matching rows. Deferred to after 0.7.0: it is net new capability rather than
-core, and no current workload needs it. `meta` is already JSON and the
-selectivity routing touches no schema, so nothing about deferring it is
-expensive. W2b (chunked document knowledge) is the likely first consumer.
+**Metadata filtering (`DESIGN.md` §8).** The `Filter` AST over `json_extract`.
+The routing beneath it is built: `search(allowed:)` already chooses between
+post-filtered HNSW and an exact scan over the allowed rows. What remains is
+compiling a `Filter` to an allowed set (or straight to the exact scan's SQL,
+which avoids materialising a large set). No current workload needs it; W2b
+(chunked document knowledge) is the likely first consumer, and layers on top
+can already restrict by id.
 
 **int8 vector quantisation (`DESIGN.md` §5.3).** The `encoding` metadata key is
 already written, so this needs no migration. A 768-dimension vector drops from
@@ -79,6 +91,11 @@ with a different index strategy, raises rather than serving reads. Building the
 graph in memory without persisting it would work, and is the obvious fix if a
 readonly consumer appears.
 
+**Count index rebuilds.** A rollback after an index write rebuilds the index;
+one without does not. Nothing exposes which happened, so the specs check that
+the store is correct afterwards but not that a needless rebuild was avoided. A
+`rebuilds` figure in `stats` would close that, and help benchmarks too.
+
 **Suite runtime.** 28 seconds, dominated by the 500-entry volume specs and the
 2,000-vector recall harness. Tag them, or shrink the corpora, if it starts
 costing more than it catches.
@@ -91,8 +108,9 @@ ingest is real.
 dimensions takes 6.72 ms, where the arithmetic alone — some 750k multiply-adds
 — should take well under a millisecond. The cost is per-row: a SQLite fetch
 plus `unpack_vector` building a fresh 3 KB slice that is discarded
-immediately. A reusable buffer through `Repository#each_live_vector` would
-likely take most of it back. Matters for the recall harness and for anyone
+immediately. `Repository#each_vector_in` already reuses one buffer for
+restricted scans; the same for `each_live_vector` would likely take most of
+it back. Matters for the recall harness and for anyone
 using Flat on a store of any size; does not affect HNSW, which reads a handful
 of nodes per query.
 

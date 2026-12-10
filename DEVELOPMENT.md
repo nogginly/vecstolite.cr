@@ -131,7 +131,10 @@ flowchart TD
   nothing about graphs, beams or embedding.
 - An `Index::Strategy` knows about vectors and, if it keeps a graph, about
   positions within it. It speaks stable entry ids at its boundary.
-- `Store` orchestrates, and owns every transaction boundary.
+- `Store` orchestrates, and owns every transaction boundary. Callers who keep
+  their own tables get a `Scope` inside `Store#transaction` or `Store#read`:
+  it runs their SQL on the same connection, and only for the length of the
+  block.
 
 ### Two id spaces
 
@@ -343,6 +346,58 @@ state. Rather than tracking and undoing individual graph mutations, `Store`
 discards the index and rebuilds from the surviving vectors. O(n), and correct
 by construction: after a rollback the database is the source of truth.
 
+Only a rollback that follows an index write (`add`, `bulk`, `compact!`) pays
+for this. Tombstones and payloads live only in rows, which the rollback
+restores on its own.
+
+### One scope per store, joined rather than nested
+
+Every write, and every caller block (`transaction`, `read`), runs inside a
+*scope*: one SQLite transaction plus four pieces of state.
+
+&nbsp;|Holds                               |Why                                                                                  
+------|------------------------------------|-------------------------------------------------------------------------------------
+depth |how many calls share the scope      |only the outermost call begins or ends the transaction                               
+owner |the fibre that opened it            |a store write from another fibre raises instead of joining someone else's transaction
+dirty |whether an index write ran          |set *before* the write, so one that fails part way through still triggers a rebuild  
+poison|the first error a store write raised|the scope rolls back even if the caller rescued it                                   
+
+```mermaid
+---
+config:
+  layout: elk
+---
+flowchart TD
+    C["store call or caller block"] --> D{{"scope open?"}}
+    D -- no --> O["open: begin, claim for this fibre"]
+    D -- yes --> J{{"same fibre, and not a write inside a read?"}}
+    J -- no --> X["raise"]
+    J -- yes --> IN["join: depth + 1"]
+    O --> RUN["run"]
+    IN --> RUN
+    RUN --> E{{"outermost, and raised or poisoned?"}}
+    E -- no --> CM["commit"]
+    E -- yes --> RB["roll back, rebuild if dirty, raise"]
+```
+
+Three choices here are deliberate:
+
+- **No savepoints.** crystal-db refuses a second `transaction` on a
+  connection, and offers nesting only through savepoints. An inner savepoint
+  rollback would still need an index rebuild, from rows the outer transaction
+  might itself roll back: two rebuilds, the first possibly from rows that never
+  commit. Joining means one outcome and at most one rebuild, after it is known.
+- **Strict poisoning.** A store error rolls back the whole scope, including a
+  validation error raised before anything was written. Loosening this later
+  breaks only code that relies on the forced rollback; tightening it later
+  would break every caller that rescues and carries on.
+- **Reads are enforced by SQLite.** A read scope turns on `PRAGMA query_only`,
+  so a caller's own SQL cannot write through it either — including on a
+  readonly store, where "readonly" is otherwise the store's own flag. Store
+  writes and `transaction` inside a read raise before reaching SQLite, because
+  upgrading a read to a write part way through can fail with `SQLITE_BUSY` in
+  a way the block cannot retry.
+
 ### Neighbours are chosen for diversity, not proximity alone
 
 Taking simply the nearest `m` candidates leaves a node in a dense cluster with
@@ -391,6 +446,10 @@ store does not.
 
 The 0.7.0 baseline, with the conditions that produced it. Replace rather than
 append: a stale number is worse than none.
+
+It still holds for 0.8.0: `ingest` and `cache` at 10,000 entries, run against
+0.7.0 on the same machine with Crystal 1.22.3, were within ±2% for HNSW. Flat
+single adds cost about 8 µs more per call, for scope bookkeeping.
 
 **Conditions, unless a table says otherwise:** Crystal 1.21.0 on Apple M5 Pro;
 `LexicalEmbedder` at 768 dimensions over the benchmark's synthetic

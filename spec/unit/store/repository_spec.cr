@@ -92,6 +92,25 @@ Spectator.describe Vecstolite::Repository do
       repo.close
     end
 
+    it "reads the vectors of chosen live entries into one buffer" do
+      repo = Repo.open(":memory:", dimensions: dims)
+      a = repo.insert_entry("a", vec(1_f32, 0_f32, 0_f32, 0_f32))
+      b = repo.insert_entry("b", vec(0_f32, 1_f32, 0_f32, 0_f32))
+      c = repo.insert_entry("c", vec(0_f32, 0_f32, 1_f32, 0_f32))
+      repo.insert_entry("d", vec(0_f32, 0_f32, 0_f32, 1_f32))
+      repo.tombstone(b)
+
+      buffer = Vecstolite::Embedding.new(dims)
+      seen = [] of {Int64, Array(Float32)}
+      repo.each_vector_in(Set{c, a, b, 9_999_i64}, buffer) do |id, vector|
+        expect(vector.to_unsafe).to eq buffer.to_unsafe
+        seen << {id, vector.to_a}
+      end
+
+      expect(seen).to eq [{a, [1_f32, 0_f32, 0_f32, 0_f32]}, {c, [0_f32, 0_f32, 1_f32, 0_f32]}]
+      repo.close
+    end
+
     it "finds an entry by key" do
       repo = Repo.open(":memory:", dimensions: dims)
       id = repo.insert_entry("sky", vec(1_f32, 0_f32, 0_f32, 0_f32), key: "doc-1")

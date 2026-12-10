@@ -30,7 +30,7 @@ actions:
     command: bin/ameba src/ samples/
     description: Run Crystal source linter (ameba)
   test_specs:
-    command: crystal spec -Dtest
+    command: crystal spec -Dtest --order=random
     description: Run all tests (spectator)
   test:
     command: ops test_specs && ops build && ops lint

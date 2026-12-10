@@ -63,7 +63,7 @@ jobs:
 
       - name: Run tests (Unix)
         if: ${{ runner.os != 'Windows' }}
-        run: crystal spec -Dtest
+        run: crystal spec -Dtest --order=random
 
       # ---- Build releases on all platforms
 

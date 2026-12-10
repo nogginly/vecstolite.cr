@@ -263,9 +263,18 @@ Spectator.describe Vecstolite::Store do
       store.close
     end
 
-    it "does nothing for an empty batch" do
+    it "returns the new entry ids in the order they were added" do
       store = Store.open(":memory:", embedder)
-      store.bulk { |batch| }
+      ids = store.bulk { |batch| SENTENCES.each { |text| batch.add(text) } }
+
+      expect(ids.size).to eq SENTENCES.size
+      expect(ids.map { |id| store.get(id).try(&.text) }).to eq SENTENCES.to_a
+      store.close
+    end
+
+    it "does nothing for an empty batch, and returns no ids" do
+      store = Store.open(":memory:", embedder)
+      expect(store.bulk { |batch| }).to be_empty
       expect(store.size).to eq 0
       store.close
     end

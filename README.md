@@ -177,7 +177,56 @@ end
 ```
 
 Existing payload ids work too. If anything fails, the whole batch rolls back —
-payloads included — and the store is left as it was.
+payloads included — and the store is left as it was. `bulk` returns the new
+entry ids, in the order they were added.
+
+### Your own tables
+
+A layer built on Vecstolite, such as a knowledge graph, can keep its own
+tables in the same file and commit them together with the store's entries.
+`transaction` runs a block in one write transaction and yields a `Scope` for
+your SQL; `add`, `bulk` and `delete` inside the block join it:
+
+```cr
+store.transaction do |scope|
+  scope.exec "CREATE TABLE IF NOT EXISTS notes (" \
+             "entry_id INTEGER REFERENCES vecsto_entries(id) ON DELETE SET NULL, body TEXT)"
+end
+
+vector = store.embedder.embed(body)
+store.transaction do |scope|
+  entry_id = store.add(body, vector: vector)
+  scope.exec "INSERT INTO notes (entry_id, body) VALUES (?, ?)", entry_id, body
+end
+
+count = store.read { |scope| scope.scalar("SELECT COUNT(*) FROM notes").as(Int64) }
+```
+
+`read` runs a block in one read transaction, returns its value, and works on a
+readonly store. Searches inside it see the same state as your queries.
+
+The rules:
+
+1. **All or nothing.** If the block raises, everything rolls back. If a store
+   call inside the block raises, the transaction rolls back and the error is
+   raised again when the block ends, *even if you rescued it*. Check your own
+   constraints before writing rather than relying on SQLite to reject them.
+2. **Embed first.** Pass `vector:` to `add` and `Batch#add` inside
+   `transaction`, so the embedder never runs while the write lock is held.
+3. **`read` is read-only.** Store writes, `transaction`, and SQL that writes
+   all raise inside it. `compact!` and `close` raise inside either block.
+4. **A rollback after `add` or `bulk` rebuilds the index**, which takes time in
+   proportion to the store's size. A rollback with no such write does not.
+5. **Leave `vecsto_*` tables alone**, prefix your own, and do not keep a
+   `Scope` after its block: it raises if used.
+6. **Foreign keys** into `vecsto_entries` must say `ON DELETE SET NULL` or
+   `ON DELETE CASCADE`. `compact!` deletes tombstoned entry rows, and the
+   default action would make it fail.
+7. **One fibre at a time.** A store write from another fibre while a block is
+   open raises.
+
+Keep your schema's version in a table of your own rather than in
+`vecsto_meta`.
 
 ### Searching
 
@@ -194,6 +243,25 @@ To trade speed for recall, widen the search beam:
 ```cr
 results = store.search("sky colour", k: 5, ef_search: 100)
 ```
+
+To search only some entries — only a layer's entities, say — pass their ids:
+
+```cr
+results = store.search("sky colour", k: 5, allowed: Set{sky_id, sea_id, grass_id})
+```
+
+How the store answers depends on the size of the set, and
+`store.exact_search?(allowed.size)` tells you which way it will go:
+
+- **A small set is scanned exactly**: at most `flat_threshold` entries (10,000)
+  or under `flat_ratio` (5%) of the live ones. The result is the true nearest
+  `k` among them, and costs time in proportion to the set's size.
+- **A larger set filters the index's results.** This is fast and approximate,
+  and can return fewer than `k`. The store asks the index for enough hits that
+  about twice `k` should be allowed, then widens like the tombstone search
+  below.
+
+Both limits are settable at open. Tombstoned ids in the set are skipped.
 
 ### Deleting and compacting
 
@@ -308,6 +376,8 @@ refuses to open a store whose graph was not saved cleanly.
 A store is single-threaded. If several fibres share one, serialise access
 yourself — with a `Mutex`, for example. Internal locking would protect
 individual calls but not sequences of them, giving a false sense of safety.
+The one check the store does make: while a `transaction` or `read` block is
+open, a write from any other fibre raises instead of silently joining it.
 
 ## Development
 

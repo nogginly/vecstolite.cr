@@ -1,9 +1,13 @@
-# Design: As of Vecstolite 0.7.0
+# Design: As of Vecstolite 0.8.0
 
 Status: **accepted, as built** — reconciled with the implementation on the
 `redesign-for-0.7.0` branch. Where the build departed from the original
 proposal, the text below describes what was built and says why. Outstanding
 work lives in `SCOPE.md`, not here.
+
+0.8.0 adds caller scopes and restricted search for layers built on Vecstolite
+(§6 "Caller scopes", §8 "Restricting to chosen entries"), with no schema
+change. Everything else below is the 0.7.0 redesign.
 
 This document describes the 0.7.0 redesign of `vecstolite.cr`. It is a breaking
 release: the API, the schema and the class structure all change. Databases
@@ -442,7 +446,7 @@ The proposed `entries_for_payload` was not built; nothing needed it.
 ### Bulk
 
 ```cr
-def bulk(& : Batch(M, P) ->) : Nil
+def bulk(& : Batch(M, P) ->) : Array(Int64)
 
 store.bulk do |batch|
   pair = batch.add_payload(Translation.new("The sky is blue.", "Le ciel est bleu."))
@@ -461,6 +465,37 @@ batch has no id yet. `Batch#add_payload` returns a placeholder that
 transaction. A placeholder is only valid in the batch that issued it. This
 differs from 0.6.x, where inserts happened immediately and `add_payload`
 returned a real id.
+
+Since 0.8.0, `bulk` returns the new entry ids in `add` order, so a caller can
+attach its own rows to them.
+
+### Caller scopes (0.8.0)
+
+```cr
+def transaction(& : Scope ->) : Nil
+def read(& : Scope -> T) : T forall T
+```
+
+Added so that a layer built on Vecstolite (the first is a knowledge graph for
+W2a and W2b) can keep its own tables in the same file and commit them with the
+store's entries. Vecstolite gains no graph concept, and the core schema stays
+at version 4.
+
+Departures from the extension-points proposal, and why:
+
+1. **No schema-extension hook.** The proposal's `SchemaExtension` was cut:
+   a consumer creates and versions its own tables inside `transaction`. A hook
+   would tie core to consumers' versions for no gain until a second consumer
+   exists.
+2. **A narrow `Scope`, not the connection.** The raw `DB::Connection` would
+   allow a nested `db.transaction`, closing the connection, or keeping it past
+   the block.
+3. **Joining, not savepoints**, with strict poisoning and reads enforced by
+   `PRAGMA query_only`. The reasoning is in `DEVELOPMENT.md`, "One scope per
+   store, joined rather than nested".
+
+The proposal's other half, an `allowed:` argument on search, is built: see §8,
+"Restricting to chosen entries".
 
 ### Search
 
@@ -568,12 +603,11 @@ benchmark reports score parity alongside it for that reason.
 
 ## 8. Filtering
 
-> **Deferred to after 0.7.0.** Filtering is net new capability rather than core
-> to storing and finding vectors, and no current workload needs it. Nothing
-> about deferring it is expensive: `meta` is already JSON, the selectivity
-> routing touches no schema, and `filter:` can be added to `search` as a
-> defaulted argument without breaking callers. The design below stands as the
-> plan.
+> **`filter:` deferred; `allowed:` built in 0.8.0.** Filtering
+> on `meta` is net new capability, and no current workload needs it. The layer
+> beneath it — restricting a search to a set of entry ids, with the routing
+> below — was built for layers on top of Vecstolite (§6, "Caller scopes"). A
+> later `filter:` compiles to that set, so the routing is shared.
 
 ```cr
 filter = Vecstolite::Filter.eq("language", "fr") &
@@ -593,30 +627,51 @@ while pretending most of its nodes are absent, because those nodes are the
 roads. So the store picks per query:
 
 ```mermaid
+---
+config:
+  layout: elk
+---
 flowchart TD
-    Q["search(query, k, filter)"] --> F{"filter given?"}
-    F -->|no| ANN["index.search(k, ef)"]
-    F -->|yes| CNT["repository.count_matching(filter)"]
-    CNT --> SEL{"matches <= flat_threshold
-    or matches / live < ratio?"}
-    SEL -->|yes, selective| EX["exact scan over
-    matching rows only"]
-    SEL -->|no, permissive| POST["index.search with allowed set,
-    oversample k -> 4k -> 16k,
+    Q["search(query, k, allowed)"] --> F{{"allowed given?"}}
+    F -->|no| ANN["index.search, k first"]
+    F -->|yes| SEL{{"size <= flat_threshold
+    or size / live < flat_ratio?"}}
+    SEL -->|yes, selective| EX["exact scan over the allowed
+    rows only, tombstones skipped in SQL"]
+    SEL -->|no, permissive| POST["index.search with allowed,
+    first request about 2k / share"]
+    ANN --> OS["widen fourfold per round,
     capped at oversample_rounds"]
-    ANN --> R["resolve ord -> entry, memoise payloads"]
+    POST --> OS
+    OS --> R["resolve: drop tombstones, memoise payloads"]
     EX --> R
-    POST --> R
     R --> OUT["Array(SearchResult)"]
 ```
 
-Defaults: `flat_threshold = 10_000` rows, `ratio = 0.05`, `oversample_rounds = 3`
-rounds. All three are settable at open. When the oversample cap is reached the
-result is short of `k` rather than looping to a full-graph search — 0.6.x's
-tombstone loop could escalate to scanning everything on every query.
+Defaults: `flat_threshold = 10_000` rows, `flat_ratio = 0.05`,
+`oversample_rounds = 3` rounds. All three are settable at open. When the
+oversample cap is reached the result is short of `k` rather than looping to a
+full-graph search — 0.6.x's tombstone loop could escalate to scanning
+everything on every query.
 
-Tombstone exclusion uses this same `allowed` mechanism, so there is one code
-path, not two.
+### Restricting to chosen entries
+
+`search(query, allowed: ids)` is the routing above with the set given
+directly. Two things in the build depart from the plan:
+
+1. **The first request is sized by the set's share.** Starting at `k`, as an
+   unrestricted search does, three rounds reach `16k`, which leaves only
+   `16k × share` allowed hits: at a 6% set, recall measured 0.77. Asking first
+   for about `2k / share` expects roughly `2k` allowed hits at once, and
+   measured 1.0 at 6% and at 10%. The harness is in `allowed_spec.cr`.
+2. **Tombstones are not excluded through `allowed`.** The plan had one code
+   path for both. The build drops tombstones in `resolve`, and the exact
+   branch also skips them in SQL. Building a set of every live id per query
+   would cost more than the oversampling it replaces.
+
+Filtering half the entries scored 1.0 even where an unrestricted search did
+not: the first round's filtered-out hits widen the next request, so a
+restricted query searches harder than an unrestricted one.
 
 ### Indexed meta fields (optional)
 
