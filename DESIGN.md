@@ -1,9 +1,13 @@
-# Design: As of Vecstolite 0.7.0
+# Design: As of Vecstolite 0.8.0
 
 Status: **accepted, as built** — reconciled with the implementation on the
 `redesign-for-0.7.0` branch. Where the build departed from the original
 proposal, the text below describes what was built and says why. Outstanding
 work lives in `SCOPE.md`, not here.
+
+0.8.0 adds caller scopes and restricted search for layers built on Vecstolite
+(§6 "Caller scopes", §8 "Restricting to chosen entries"), with no schema
+change. Everything else below is the 0.7.0 redesign.
 
 This document describes the 0.7.0 redesign of `vecstolite.cr`. It is a breaking
 release: the API, the schema and the class structure all change. Databases
@@ -462,10 +466,10 @@ transaction. A placeholder is only valid in the batch that issued it. This
 differs from 0.6.x, where inserts happened immediately and `add_payload`
 returned a real id.
 
-After 0.7.0, `bulk` returns the new entry ids in `add` order, so a caller can
+Since 0.8.0, `bulk` returns the new entry ids in `add` order, so a caller can
 attach its own rows to them.
 
-### Caller scopes (after 0.7.0)
+### Caller scopes (0.8.0)
 
 ```cr
 def transaction(& : Scope ->) : Nil
@@ -599,7 +603,7 @@ benchmark reports score parity alongside it for that reason.
 
 ## 8. Filtering
 
-> **`filter:` deferred to after 0.7.0; `allowed:` built after it.** Filtering
+> **`filter:` deferred; `allowed:` built in 0.8.0.** Filtering
 > on `meta` is net new capability, and no current workload needs it. The layer
 > beneath it — restricting a search to a set of entry ids, with the routing
 > below — was built for layers on top of Vecstolite (§6, "Caller scopes"). A

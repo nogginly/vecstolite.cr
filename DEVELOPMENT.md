@@ -447,6 +447,10 @@ store does not.
 The 0.7.0 baseline, with the conditions that produced it. Replace rather than
 append: a stale number is worse than none.
 
+It still holds for 0.8.0: `ingest` and `cache` at 10,000 entries, run against
+0.7.0 on the same machine with Crystal 1.22.3, were within ±2% for HNSW. Flat
+single adds cost about 8 µs more per call, for scope bookkeeping.
+
 **Conditions, unless a table says otherwise:** Crystal 1.21.0 on Apple M5 Pro;
 `LexicalEmbedder` at 768 dimensions over the benchmark's synthetic
 corpus, every sentence unique; graph seeded; `Index.hnsw` defaults (m=16,

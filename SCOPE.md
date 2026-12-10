@@ -14,12 +14,18 @@ outstanding belongs here, because nobody greps a codebase for open questions.
 
 ## MUST FIX
 
-**Release a tombstoned entry's key.** `Repository#tombstone` clears text, meta
-and payload but not `key`, and `check_key_available` finds tombstoned rows, so
-a deleted key cannot be added again until `compact!`. Any re-ingest under
-deterministic keys hits this. Set `key = NULL` in both tombstone statements,
-and say in the README that `get_by_key` on a deleted key returns `nil`. A
-separate small PR.
+**Release a tombstoned entry's key (for 0.8.1).** `Repository#tombstone` clears
+text, meta and payload but not `key`, and `check_key_available` finds
+tombstoned rows, so a deleted key cannot be added again until `compact!`. Any
+re-ingest under deterministic keys hits this. The fix:
+
+1. Set `key = NULL` in both tombstone statements.
+2. On a writable open, run `UPDATE vecsto_entries SET key = NULL WHERE
+   deleted = 1` once, so tombstones written by 0.7.0 and 0.8.0 release theirs
+   too. Idempotent; no schema change.
+3. **Call out in the release note:** `get_by_key` on a deleted key returns
+   `nil`. Today it returns the tombstone, with its text and metadata cleared,
+   because `entry_by_key` does not filter deleted rows.
 
 ---
 
