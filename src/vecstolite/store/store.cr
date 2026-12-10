@@ -455,7 +455,7 @@ module Vecstolite
       # which is a latency cliff rather than a slow answer. Running `compact!`
       # is what restores full results.
       results = [] of SearchResult(M, P)
-      request = k
+      request = first_request(k, allowed)
       @oversample_rounds.times do
         request = Math.min(request, @index.size)
         results = resolve(@index.search(query, k: request, ef: ef_search, allowed: allowed), k)
@@ -463,6 +463,16 @@ module Vecstolite
         request *= 4
       end
       results
+    end
+
+    # How many hits to ask the index for first. Unrestricted, *k*. With an
+    # allowed set, enough that about twice *k* of them should be allowed,
+    # given the share of live entries the set covers.
+    private def first_request(k : Int32, allowed : Set(Int64)?) : Int32
+      return k unless allowed
+      live = @repo.live_count
+      return k if live == 0 || allowed.size >= live
+      Math.max(k, (2.0 * k * live / allowed.size).ceil.to_i32)
     end
 
     # True when a search restricted to *allowed_size* entries scans them

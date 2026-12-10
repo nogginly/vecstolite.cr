@@ -12,6 +12,13 @@ Spectator.describe "Vecstolite::Store search with allowed" do
     Vecstolite::Embedding.new(dims) { |i| values[i] / norm }
   end
 
+  # A unit vector near *centre*. Small *spread* means tight clusters.
+  private def near(rng : Random, centre : Array(Float32), spread : Float64) : Vecstolite::Embedding
+    values = centre.map { |c| (c + rng.rand(-spread..spread)).to_f32 }
+    norm = Math.sqrt(values.sum { |v| v * v }).to_f32
+    Vecstolite::Embedding.new(values.size) { |i| values[i] / norm }
+  end
+
   # A store of *count* random unit vectors, with the vectors by entry id.
   private def seeded(count : Int32, seed : Int32 = 7, **options)
     rng = Random.new(seed)
@@ -119,6 +126,68 @@ Spectator.describe "Vecstolite::Store search with allowed" do
   end
 
   describe "post-filter branch" do
+    # Recall of the post-filter branch against brute force over the same set,
+    # on the index harness's corpus: 2,000 clustered vectors, held-out queries,
+    # and its deliberately weak graph (m 8, ef_construction 64), at k = ef = 5.
+    #
+    # One oversample round isolates the first request, which is sized from the
+    # set's share of live entries. With the request fixed at k instead, one
+    # round scores about 0.15 at 10%; with three rounds and sizing, every case
+    # scores 1.0 and the harness measures nothing.
+    #
+    # Measured at seed 11: 0.960 unrestricted, 1.0 at 50%, 0.976 at 10% and
+    # 0.976 at 6%. Half the entries scores 1.0 by construction — filtering half
+    # the beam out widens the request, so it searches harder than an
+    # unrestricted query — and has no saturation guard. The smaller sets share
+    # one, on their mean: a single seed is too close to 1.0 to guard each.
+    let(postfilter_floor) { 0.95 }
+
+    private def postfilter_recall(fraction : Float64) : Float64
+      rng = Random.new(11)
+      centres = Array.new(50) { Array(Float32).new(dims) { rng.rand(-1.0..1.0).to_f32 } }
+      store = Store.open(":memory:", embedder,
+        index: Vecstolite::Index.hnsw(m: 8, ef_construction: 64, seed: 11),
+        flat_threshold: 0, flat_ratio: 0.0, oversample_rounds: 1)
+      vectors = {} of Int64 => Vecstolite::Embedding
+      2_000.times do |i|
+        vector = near(rng, centres[i % 50], 0.3)
+        vectors[store.add("entry #{i}", vector: vector)] = vector
+      end
+      queries = Array.new(25) { |i| near(rng, centres[i % 50], 0.3) }
+      allowed = vectors.keys.sample((2_000 * fraction).to_i, rng).to_set
+
+      matched = queries.sum do |query|
+        found = store.search_vector(query, k: 5, ef_search: 5, allowed: allowed).map(&.id).to_set
+        (found & nearest(query, vectors, allowed, 5).to_set).size
+      end
+      store.close
+      matched / (queries.size * 5).to_f
+    end
+
+    it "keeps recall at half the entries" do
+      expect(postfilter_recall(0.5)).to be >= postfilter_floor
+    end
+
+    it "keeps recall at 10% and 6% of the entries, without saturating" do
+      tenth = postfilter_recall(0.1)
+      six_percent = postfilter_recall(0.06)
+      expect(tenth).to be >= postfilter_floor
+      expect(six_percent).to be >= postfilter_floor
+
+      # A harness that scores a perfect 1.0 cannot register a regression. If
+      # this fails, harden the corpus and recalibrate; do not delete it.
+      expect((tenth + six_percent) / 2).to be < 1.0
+    end
+
+    it "copes with a store smaller than k" do
+      store, vectors, rng = seeded(3, flat_threshold: 0, flat_ratio: 0.0)
+      allowed = vectors.keys.first(2).to_set
+
+      found = store.search_vector(unit(rng, dims), k: 5, allowed: allowed)
+      expect(found.map(&.id).to_set).to eq allowed
+      store.close
+    end
+
     it "returns only allowed entries" do
       store, vectors, rng = seeded(300, flat_threshold: 0, flat_ratio: 0.0)
       allowed = vectors.keys.sample(150, rng).to_set
