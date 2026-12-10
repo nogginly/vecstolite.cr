@@ -1,5 +1,5 @@
 name: vecstolite
-version: 0.7.0
+version: 0.8.0
 license: MPL2
 description: |
   A vector store for Crystal applications.
