@@ -1,3 +1,4 @@
+require "file_utils"
 require "../../spec_helper"
 
 Spectator.describe Vecstolite::Repository do
@@ -11,6 +12,16 @@ Spectator.describe Vecstolite::Repository do
   private def vec(*values : Float32) : Vecstolite::Embedding
     floats = values.to_a
     Vecstolite::Embedding.new(floats.size) { |i| floats[i] }
+  end
+
+  describe ".connection_uri" do
+    it "round-trips every path through the driver" do
+      ["C:\\Users\\runner\\AppData\\Local\\Temp\\store.db", "D:/a/_temp/x?y.db",
+       "/tmp/a b/x+y#1%2.db", "relative/store.db", "/tmp/ünï.db", ":memory:"].each do |path|
+        uri = URI.parse(Repo.connection_uri(path))
+        expect(SQLite3::Connection.filename(uri)).to eq path
+      end
+    end
   end
 
   # ---------------------------------------------------------------------------
@@ -27,6 +38,18 @@ Spectator.describe Vecstolite::Repository do
       repo = Repo.open(":memory:", dimensions: dims)
       expect(repo.entry_count).to eq 0
       repo.close
+    end
+
+    it "opens the file at exactly the path given" do
+      dir = File.tempname("vecsto uri+1 #x%2")
+      path = File.join(dir, "a b+c#1%2.db")
+      Dir.mkdir_p(dir)
+      begin
+        Repo.open(path, dimensions: dims).close
+        expect(Dir.children(dir)).to contain "a b+c#1%2.db"
+      ensure
+        FileUtils.rm_rf(dir)
+      end
     end
 
     it "fails when the file is missing and creation is not allowed" do

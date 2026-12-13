@@ -124,7 +124,7 @@ module Vecstolite
       # DB.connect rather than DB.open: SQLite is single-writer, so a pool buys
       # nothing, and every statement inside a transaction must share one
       # connection.
-      @db = DB.connect(connection_uri(path))
+      @db = DB.connect(Repository.connection_uri(path))
       @closed = false
       @dimensions = dimensions
       @encoding = encoding
@@ -139,9 +139,13 @@ module Vecstolite
       end
     end
 
-    # `":memory:"` must be percent-encoded, or its colons parse as a URI port.
-    private def connection_uri(path : String) : String
-      path == ":memory:" ? "sqlite3://%3Amemory%3A" : "sqlite3://#{path}"
+    # :nodoc:
+    # The connection URI for *path*. The driver decodes the file name with
+    # `URI.decode_www_form`, so the whole path is form-encoded after the scheme,
+    # with no `//`: a Windows drive letter would otherwise parse as a host and
+    # port, `+` as a space, and `#` or `?` would end the path.
+    def self.connection_uri(path : String) : String
+      "sqlite3:#{URI.encode_www_form(path)}"
     end
 
     # The page size this database was created with, which may differ from

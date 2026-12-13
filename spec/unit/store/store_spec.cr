@@ -456,6 +456,9 @@ Spectator.describe Vecstolite::Store do
       expect(reopened.size).to eq SENTENCES.size
       expect(reopened.search("green grass", k: 1).first.text).to eq "The grass is green."
       reopened.close
+    ensure
+      # Windows cannot delete a file that is still open.
+      store.try &.close
     end
   end
 
