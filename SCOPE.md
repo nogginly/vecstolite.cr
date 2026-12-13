@@ -14,7 +14,7 @@ outstanding belongs here, because nobody greps a codebase for open questions.
 
 ## MUST FIX
 
-**Release a tombstoned entry's key (for 0.8.1).** `Repository#tombstone` clears
+**Release a tombstoned entry's key** `Repository#tombstone` clears
 text, meta and payload but not `key`, and `check_key_available` finds
 tombstoned rows, so a deleted key cannot be added again until `compact!`. Any
 re-ingest under deterministic keys hits this. The fix:
