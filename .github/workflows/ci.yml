@@ -13,11 +13,16 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, crystal: "1.20" }
-          - { os: ubuntu-24.04-arm, crystal: "1.20" }
-          - { os: macos-latest, crystal: "1.20" }
-          - { os: windows-latest, crystal: "1.20" }
+          - { os: ubuntu-latest, crystal: latest }
+          - { os: ubuntu-24.04-arm, crystal: latest }
+          - { os: macos-latest, crystal: latest }
+          - { os: windows-latest, crystal: latest }
 
     runs-on: ${{ matrix.os }}
+
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout code
@@ -25,6 +30,8 @@ jobs:
 
       - name: Install Crystal
         uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: ${{ matrix.crystal }}
 
       - name: Cache shards
         uses: actions/cache@v5
@@ -32,74 +39,17 @@ jobs:
           path: |
             lib
             bin/ameba*
-          key: ${{ matrix.os }}-shards-${{ hashFiles('**/shard.lock') }}
+          key: ${{ matrix.os }}-${{ matrix.crystal }}-shards-${{ hashFiles('**/shard.lock') }}
 
-      # ---- Build debug release and check code quality on one platform
-
-      - name: Install shards with dev tools (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        # This installs development dependencies
-        run: shards check || shards install
-
-      - name: Setup debug environment (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        run: mkdir -p bin/debug
-
-      - name: Build Debug (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        run: SHARDS_BIN_PATH=bin/debug shards build --debug
-
-      - name: Check formatting (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        run: crystal tool format; git diff --exit-code src
-
-      - name: Build ameba  (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        run: cp lib/ameba/bin/ameba.cr bin && crystal build -o bin/ameba bin/ameba.cr
-
-      - name: Run static code analysis (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        run: bin/ameba src/
-
-      - name: Run tests (Unix)
-        if: ${{ runner.os != 'Windows' }}
-        run: crystal spec -Dtest --order=random
-
-      # ---- Build releases on all platforms
-
-      - name: Install shards for building release
-        if: ${{ runner.os != 'Linux' }}
-        # This skips installing development dependencies
-        run: shards --production check || shards --production install
-
-      # Non-Windows
-      - name: Setup release environment
-        if: ${{ runner.os != 'Windows' }}
-        run: mkdir -p bin/release
-
-      - name: Build Release
-        if: ${{ runner.os != 'Windows' }}
-        run: SHARDS_BIN_PATH=bin/release shards --production build --release
-
-      # - name: Run Release
-      #   if: ${{ runner.os != 'Windows' }}
-      #   run: bin/release/benchmark 2>&1 | grep "Usage"
-
-      # - name: Run Test 00
-      #   if: ${{ runner.os != 'Windows' }}
-      #   run: crystal run --release samples/test00.cr
-
-      # Ah, Windows.
+      # Ah, Windows: link against SQLite from Chocolatey.
       - name: Setup MSVC environment (Windows)
         if: ${{ runner.os == 'Windows' }}
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Setup release environment (Windows)
+      - name: Install SQLite (Windows)
         if: ${{ runner.os == 'Windows' }}
         shell: powershell
         run: |
-          mkdir bin -ErrorAction SilentlyContinue
-          mkdir bin\release -ErrorAction SilentlyContinue
           choco install sqlite --no-progress --params "/NoTools"
 
           $sqliteToolsPath = "C:\ProgramData\chocolatey\lib\SQLite\tools"
@@ -117,10 +67,28 @@ jobs:
           cd $sqliteToolsPath
           lib.exe /machine:x64 /def:sqlite3.def /out:sqlite3.lib /name:sqlite3.dll
 
-      - name: Build Release (Windows)
-        if: ${{ runner.os == 'Windows' }}
-        shell: powershell
-        env:
-          SHARDS_BIN_PATH: "bin/release"
-        run: |
-          shards --production build --release
+      - name: Install shards with dev tools
+        run: make deplibs
+
+      # ---- Check code quality on one platform
+
+      - name: Check formatting
+        if: ${{ runner.os == 'Linux' }}
+        run: make format-check
+
+      - name: Run static code analysis
+        if: ${{ runner.os == 'Linux' }}
+        run: make lint
+
+      # ---- Test and build on all platforms
+
+      - name: Run tests
+        # Not yet blocking on Windows, until its first runs are green.
+        continue-on-error: ${{ runner.os == 'Windows' }}
+        run: make test
+
+      - name: Build Debug
+        run: make build
+
+      - name: Build Release
+        run: make release
