@@ -8,7 +8,7 @@ environment ?= dev
 .DEFAULT_GOAL := help
 
 .PHONY: help deplibs deplibs-production deps test lint format format-check \
-	check build release docs bench-build bench-build-16k clean wipe run
+	check build release docs bench-build clean wipe run
 
 # Show available targets (mirrors `ops` action list)
 help:
@@ -24,7 +24,6 @@ help:
 	@echo "  release                Build every target for release, into bin/release/"
 	@echo "  docs                   Generate API docs in docs/ (not committed)"
 	@echo "  bench-build            Build the benchmark, into bin/release/"
-	@echo "  bench-build-16k        Build the benchmark with 16 KB pages"
 	@echo "  clean                  Clear prior builds"
 	@echo "  wipe                   Clear build caches and prior builds"
 	@echo "  run                    Compile and run the source file"
@@ -87,11 +86,6 @@ docs:
 bench-build:
 	@mkdir -p bin/release
 	$(CRYSTAL) build --release $(BUILD_FLAGS) samples/benchmark.cr -o bin/release/benchmark
-
-# Build the benchmark with 16 KB pages
-bench-build-16k:
-	@mkdir -p bin/release
-	VECSTOLITE_PAGE_SIZE=16384 $(CRYSTAL) build --release $(BUILD_FLAGS) samples/benchmark.cr -o bin/release/benchmark-16k
 
 # Clear prior builds, keeping bin/ameba
 clean:

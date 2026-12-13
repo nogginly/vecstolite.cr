@@ -100,6 +100,10 @@ the store is correct afterwards but not that a needless rebuild was avoided. A
 2,000-vector recall harness. Tag them, or shrink the corpora, if it starts
 costing more than it catches.
 
+**Lint the specs.** `make lint` covers `src/` and `samples/`; ameba finds 40
+issues in `spec/`. Fix them, then add `spec/` to the target, so CI holds the
+specs to the same standard as the code.
+
 **`StaticEmbedder#embed_all`.** Still one at a time. Cheap to batch through the
 tokenizer and the embedding table, and worth doing when W2b's bursty document
 ingest is real.
