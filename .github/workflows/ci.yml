@@ -83,8 +83,6 @@ jobs:
       # ---- Test and build on all platforms
 
       - name: Run tests
-        # Not yet blocking on Windows, until its first runs are green.
-        continue-on-error: ${{ runner.os == 'Windows' }}
         run: make test
 
       - name: Build Debug
